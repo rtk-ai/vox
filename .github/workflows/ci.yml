@@ -25,16 +25,16 @@ jobs:
             features: metal
             deps: ""
           - name: Linux (CPU)
-            os: ubuntu-latest
+            os: ubuntu-24.04
             features: ""
             deps: libasound2-dev
           - name: Linux (CUDA)
-            os: ubuntu-latest
+            os: ubuntu-24.04
             features: cuda
             deps: libasound2-dev
             cuda: true
           - name: Windows (CPU)
-            os: windows-latest
+            os: windows-2022
             features: ""
             deps: ""
 

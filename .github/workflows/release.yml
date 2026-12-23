@@ -40,7 +40,7 @@ jobs:
           # x86_64-apple-darwin removed: ort (via piper-rs) has no prebuilt
           # binaries for Intel Macs. Intel Macs are EOL.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             features: ""
             archive: tar.gz
             deps: libasound2-dev
@@ -54,14 +54,14 @@ jobs:
             artifact_suffix: ""
             packages: true
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             features: cuda
             archive: tar.gz
             deps: libasound2-dev
             cuda: true
             artifact_suffix: "-cuda"
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            os: windows-2022
             features: ""
             archive: zip
             artifact_suffix: ""
