@@ -99,7 +99,7 @@ detect_platform() {
     case "$(uname -s)" in
         Darwin*) OS="darwin";;
         Linux*)  OS="linux";;
-        *)       error "Unsupported OS: $(uname -s). Use WSL on Windows.";;
+        *)       error "Unsupported OS: $(uname -s). On Windows, run install.ps1 in PowerShell (irm https://raw.githubusercontent.com/rtk-ai/vox/main/install.ps1 | iex) or use WSL.";;
     esac
 }
 

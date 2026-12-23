@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -39,7 +39,7 @@ jobs:
             deps: ""
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -54,7 +54,7 @@ jobs:
       # job down before a single line of Rust is compiled.
       - name: Install CUDA toolkit
         if: matrix.cuda == true
-        uses: Jimver/cuda-toolkit@v0.2.22
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.6.3'
           method: network
@@ -80,7 +80,7 @@ jobs:
           echo "CXXFLAGS=/MD" >> $env:GITHUB_ENV
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -107,7 +107,7 @@ jobs:
       # is released. Kept three days.
       - name: Keep the Windows binary
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vox-windows-pr
           path: target/debug/vox.exe
@@ -147,7 +147,7 @@ jobs:
             os: macos-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Preinstalled on the Ubuntu image, absent from the macOS one.
       - name: Install shellcheck

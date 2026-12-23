@@ -272,15 +272,14 @@ impl Home {
     }
 }
 
-/// `vox init` used to write a configuration file for each of the 14 tools,
-/// creating the directories of applications that were not installed.
+/// `vox init` must never create directories for applications that are not installed.
 #[test]
 fn mcp_init_writes_nothing_when_no_tool_is_installed() {
     let home = Home::new();
 
     let reports = home.init();
 
-    assert_eq!(reports.len(), 14);
+    assert_eq!(reports.len(), 24);
     for report in &reports {
         assert_eq!(report.status, "not installed, skipped", "{}", report.label);
         assert!(!report.installed && !report.newly_configured);
@@ -400,5 +399,80 @@ fn mcp_init_reports_a_file_it_cannot_read_and_goes_on() {
     assert_eq!(
         fs::read_to_string(home.path().join(".cursor/mcp.json")).unwrap(),
         "not json"
+    );
+}
+
+#[test]
+fn mcp_init_supports_rtk_18_agents_and_uninstall() {
+    let home = Home::new();
+    for dir in [
+        home.path().join(".gemini/antigravity"),
+        home.path().join(".trae"),
+        home.path().join(".factory"),
+        home.path().join(".vibe"),
+        home.path().join(".copilot"),
+        home.path().join(".pi"),
+        home.path().join(".omp"),
+        home.path().join(".hermes"),
+        home.path().join(".openclaw"),
+        home.path().join(".kimi"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let reports = home.init();
+    for id in [
+        "antigravity",
+        "trae",
+        "droid",
+        "vibe",
+        "copilot-cli",
+        "pi",
+        "omp",
+        "hermes",
+        "openclaw",
+        "kimi",
+    ] {
+        let r = reports.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(r.status, "configured", "agent {id} failed: {}", r.status);
+    }
+
+    // --show reports them as configured
+    let shown = init::show_mcp_status(home.path(), &home.app_config());
+    assert_eq!(
+        shown.iter().find(|r| r.id == "vibe").unwrap().status,
+        "configured"
+    );
+    assert_eq!(
+        shown.iter().find(|r| r.id == "antigravity").unwrap().status,
+        "configured"
+    );
+
+    // --uninstall cleanly removes them
+    let removed = init::uninstall_mcp(home.path(), &home.app_config(), Some(&["vibe", "trae"]));
+    assert_eq!(removed.len(), 2);
+    for r in &removed {
+        assert_eq!(r.status, "removed");
+    }
+    let shown_after = init::show_mcp_status(home.path(), &home.app_config());
+    assert_eq!(
+        shown_after.iter().find(|r| r.id == "vibe").unwrap().status,
+        "installed, not configured"
+    );
+}
+
+#[test]
+fn codex_toml_escapes_windows_paths_and_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.toml");
+    let win_path = r"C:\Users\alice\.local\bin\vox.exe";
+    let status = init::inject_codex_mcp(&cfg, "vox", win_path).unwrap();
+    assert_eq!(status, "configured");
+
+    let content = fs::read_to_string(&cfg).unwrap();
+    let parsed: toml::Table = content.parse().expect("valid TOML");
+    assert_eq!(
+        parsed["mcp_servers"]["vox"]["command"].as_str().unwrap(),
+        win_path
     );
 }

@@ -4,8 +4,9 @@
 //! default for English), `piper` (the default for other languages),
 //! `qwen-native` (voice cloning), `kokoro` (behind the `kokoro` feature) and
 //! `say` (macOS). Listening is Whisper, in [`stt`]. Everything is Rust: no
-//! Python at build or run time. [`mcp`] exposes 14 tools over stdio, and
-//! [`init`] configures 14 AI tools to use them.
+//! Python at build or run time. [`mcp`] exposes 14 tools over stdio, [`init`]
+//! configures 24 AI coding agents (including all 18 `rtk-ai/rtk` agents), and
+//! [`update`] handles self-updates from GitHub Releases.
 
 pub mod accel;
 pub mod audio;
@@ -26,3 +27,4 @@ pub mod pack;
 pub mod stt;
 pub mod timing;
 pub mod tui;
+pub mod update;

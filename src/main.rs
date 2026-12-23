@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use vox::backend::{self, SpeakOptions, TtsBackend};
 use vox::config::DEFAULT_BACKEND;
-use vox::{clone, daemon, db, init, input, mcp, pack, tui};
+use vox::{clone, daemon, db, init, input, mcp, pack, tui, update};
 
 fn parse_volume(s: &str) -> Result<f32, String> {
     let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
@@ -94,7 +94,7 @@ enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    /// Set up AI assistant integration for the tools installed here (Claude Code, Cursor, VS Code and 11 others)
+    /// Set up AI assistant integration (interactive 24-agent menu in terminal, modeled on rtk init)
     Init {
         /// Language for the generated instructions and Stop hook
         /// (default: your `vox config set lang`, else the system locale)
@@ -103,6 +103,30 @@ enum Commands {
         /// Integration mode: mcp, cli, skill, or all (default: mcp)
         #[arg(short, long, default_value = "mcp")]
         mode: InitMode,
+        /// Target specific agent(s) by id (repeatable, e.g. --agent claude --agent cursor, or 'all')
+        #[arg(short = 'a', long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Show detection and configuration status of all supported agents without making changes
+        #[arg(long)]
+        show: bool,
+        /// Remove vox MCP entries from configured agents
+        #[arg(long)]
+        uninstall: bool,
+        /// Non-interactive: auto-configure all detected agents without showing the guided menu
+        #[arg(short = 'y', long = "yes", alias = "auto-patch")]
+        yes: bool,
+    },
+    /// Update vox to the latest GitHub release (verifies SHA-256 checksum)
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already on the latest version
+        #[arg(long)]
+        force: bool,
+        /// Install a specific release tag (e.g. v0.18.0)
+        #[arg(long)]
+        version: Option<String>,
     },
     /// Launch MCP server (stdio transport for Claude Code / Claude Desktop)
     Serve,
@@ -268,7 +292,19 @@ fn main() -> Result<()> {
         Some(Commands::Setup) => tui::run(),
         Some(Commands::Bench { set }) => handle_bench(set),
         Some(Commands::Daemon { action }) => handle_daemon(action),
-        Some(Commands::Init { mode, lang }) => handle_init(mode, lang),
+        Some(Commands::Init {
+            mode,
+            lang,
+            agents,
+            show,
+            uninstall,
+            yes,
+        }) => handle_init(mode, lang, agents, show, uninstall, yes),
+        Some(Commands::Update {
+            check,
+            force,
+            version,
+        }) => handle_update(check, force, version),
         Some(Commands::Serve) => mcp::run_server(),
         Some(Commands::Pack { action }) => handle_pack(action),
         #[cfg(target_os = "macos")]
@@ -554,7 +590,92 @@ fn handle_hear(
     Ok(())
 }
 
-fn handle_init(mode: InitMode, lang: Option<String>) -> Result<()> {
+fn handle_update(check: bool, force: bool, version: Option<String>) -> Result<()> {
+    let opts = update::UpdateOptions {
+        check_only: check,
+        force,
+        version,
+    };
+    let outcome = update::run_update(&opts)?;
+    if outcome.updated {
+        println!(
+            "Updated vox: v{} -> {} ({})",
+            outcome.current,
+            outcome.latest,
+            outcome
+                .installed_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+    } else if update::is_newer(&outcome.current, &outcome.latest) {
+        println!(
+            "Update available: v{} -> {} (run `vox update` to install)",
+            outcome.current, outcome.latest
+        );
+    } else {
+        println!("vox is already up to date (v{}).", outcome.current);
+    }
+    Ok(())
+}
+
+fn handle_init(
+    mode: InitMode,
+    lang: Option<String>,
+    agents: Vec<String>,
+    show: bool,
+    uninstall: bool,
+    yes: bool,
+) -> Result<()> {
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    let app_config = init::app_config_dir(&home);
+
+    // Validate explicit --agent values early
+    let valid_ids = init::supported_agent_ids();
+    let explicit_all = agents.iter().any(|a| a.eq_ignore_ascii_case("all"));
+    let explicit_ids: Vec<&'static str> = if explicit_all {
+        valid_ids.clone()
+    } else {
+        let mut out = Vec::new();
+        for raw in &agents {
+            let lower = raw.to_ascii_lowercase();
+            let Some(&matched) = valid_ids.iter().find(|&&id| id == lower) else {
+                anyhow::bail!(
+                    "Unknown agent '{raw}'. Supported agents: {}",
+                    valid_ids.join(", ")
+                );
+            };
+            out.push(matched);
+        }
+        out
+    };
+
+    if show {
+        let reports = init::show_mcp_status(&home, &app_config);
+        for report in &reports {
+            println!(
+                "[mcp] {:<20} ({:<14}) {}",
+                report.label, report.id, report.status
+            );
+        }
+        return Ok(());
+    }
+
+    if uninstall {
+        let filter = if explicit_ids.is_empty() {
+            None
+        } else {
+            Some(explicit_ids.as_slice())
+        };
+        let reports = init::uninstall_mcp(&home, &app_config, filter);
+        for report in &reports {
+            if report.installed || filter.is_some() {
+                println!("[mcp] {:<20} {}", report.label, report.status);
+            }
+        }
+        return Ok(());
+    }
+
     let lang = vox::lang::resolve(lang.as_deref())?;
     let do_cli = matches!(mode, InitMode::Cli | InitMode::All);
     let do_mcp = matches!(mode, InitMode::Mcp | InitMode::All);
@@ -582,14 +703,28 @@ fn handle_init(mode: InitMode, lang: Option<String>) -> Result<()> {
         }
     }
 
-    // --- MCP mode: configure the MCP server for the AI tools found here ---
+    // --- MCP mode: guided checkbox menu in TTY, or direct / auto-detect ---
     if do_mcp {
         let vox_bin = std::env::current_exe().context("cannot determine vox binary path")?;
-        let home = dirs::home_dir().context("cannot determine home directory")?;
-        let reports = init::configure_mcp(
+        let selected_owned: Option<Vec<&'static str>> = if !explicit_ids.is_empty() {
+            Some(explicit_ids)
+        } else if !yes && init::guided_allowed() {
+            let targets = init::mcp_targets(&home, &app_config);
+            let picked = init::run_guided_agent_menu(&targets)?;
+            if picked.is_empty() {
+                println!("Cancelled — no agent was modified.");
+                return Ok(());
+            }
+            Some(picked)
+        } else {
+            None
+        };
+
+        let reports = init::configure_mcp_selected(
             &home,
-            &init::app_config_dir(&home),
+            &app_config,
             &vox_bin.to_string_lossy(),
+            selected_owned.as_deref(),
         );
 
         for report in &reports {
@@ -598,7 +733,7 @@ fn handle_init(mode: InitMode, lang: Option<String>) -> Result<()> {
                 restart.push(report.label);
             }
         }
-        no_tool_found = reports.iter().all(|report| !report.installed);
+        no_tool_found = selected_owned.is_none() && reports.iter().all(|report| !report.installed);
     }
 
     // --- Skill mode: create /speak slash command ---

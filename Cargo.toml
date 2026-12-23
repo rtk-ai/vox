@@ -45,8 +45,8 @@ cuda = ["qwen3-tts/cuda", "candle-core/cuda", "candle-nn/cuda", "candle-transfor
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-dirs = "6"
+rusqlite = { version = "0.44", features = ["bundled"] }
+dirs = "7"
 reqwest = { version = "0.12", features = ["blocking", "json", "stream"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "macros", "signal", "time"] }
 futures-util = "0.3"
@@ -60,9 +60,13 @@ qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs", features = ["hub"
 piper-rs = { git = "https://github.com/thewh1teagle/piper-rs" }
 include_dir = "0.7"
 kokoro-tts = { version = "0.3", optional = true }
-toml = "0.8"
-ratatui = "0.29"
-crossterm = "0.28"
+toml = "1.2"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "7", default-features = false, features = ["deflate"] }
 pocket-tts = "0.6.2"
 sys-locale = "0.3"
 # Speech-to-text (Whisper on candle) and microphone capture
