@@ -92,6 +92,44 @@ const VOICES: &[(&str, &str)] = &[
     ("nl", "nl_NL-mls-medium"),
 ];
 
+/// Additional curated voices from `rhasspy/piper-voices` exposed in
+/// `--list-voices` and `vox setup`. Any other valid voice name can still be
+/// passed directly via `-v`.
+const EXTRA_VOICES: &[&str] = &[
+    // French
+    "fr_FR-siwis-medium",
+    "fr_FR-upmc-medium",
+    "fr_FR-mls-medium",
+    "fr_FR-gilles-low",
+    // English (US & UK)
+    "en_US-lessac-high",
+    "en_US-amy-medium",
+    "en_US-ryan-high",
+    "en_US-joe-medium",
+    "en_US-kristin-medium",
+    "en_US-libritts_r-medium",
+    "en_GB-alba-medium",
+    "en_GB-cori-high",
+    "en_GB-alan-medium",
+    // German
+    "de_DE-thorsten-high",
+    "de_DE-eva_k-x_low",
+    "de_DE-karlsson-low",
+    // Spanish
+    "es_ES-carlfm-x_low",
+    "es_MX-ald-medium",
+    // Italian & Portuguese
+    "it_IT-paola-medium",
+    "pt_BR-edresson-low",
+    // European & other languages
+    "nl_BE-nathalie-medium",
+    "pl_PL-gosia-medium",
+    "uk_UA-ukrainian_tts-medium",
+    "sv_SE-nst-medium",
+    "tr_TR-dfki-medium",
+    "vi_VN-vais1000-medium",
+];
+
 const VOICES_REPO: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/main";
 const QUALITIES: &[&str] = &["x_low", "low", "medium", "high"];
 
@@ -409,7 +447,9 @@ impl TtsBackend for PiperBackend {
     }
 
     fn list_voices(&self) -> Result<Vec<String>> {
-        Ok(VOICES.iter().map(|(_, voice)| voice.to_string()).collect())
+        let mut voices: Vec<String> = VOICES.iter().map(|(_, voice)| voice.to_string()).collect();
+        voices.extend(EXTRA_VOICES.iter().map(|v| v.to_string()));
+        Ok(voices)
     }
 
     fn is_available(&self) -> bool {
@@ -482,17 +522,23 @@ mod tests {
 
     #[test]
     fn list_voices_is_what_gets_loaded() {
-        // The list used to be a second, hand-kept copy: it said fr_FR-siwis
-        // while fr_FR-tom was loaded, and kept a Japanese voice that is a 404.
+        // Every language's default voice must appear in list_voices(), and
+        // every listed voice must map to a valid rhasspy/piper-voices URL.
         let listed = PiperBackend.list_voices().unwrap();
-        let loaded: Vec<String> = crate::config::SUPPORTED_LANGS
-            .iter()
-            .filter_map(|lang| default_voice(lang).ok())
-            .map(str::to_string)
-            .collect();
-        assert_eq!(listed, loaded);
+        for lang in crate::config::SUPPORTED_LANGS {
+            if let Ok(default) = default_voice(lang) {
+                assert!(
+                    listed.iter().any(|v| v == default),
+                    "default voice {default} for {lang} missing from list_voices()"
+                );
+            }
+        }
+        for voice in &listed {
+            assert!(voice_url(voice).is_ok(), "invalid voice in list: {voice}");
+            assert!(!voice.starts_with("ja_"), "unsupported ja voice: {voice}");
+        }
         assert!(listed.contains(&"fr_FR-tom-medium".to_string()));
-        assert!(!listed.iter().any(|v| v.starts_with("ja_")));
+        assert!(listed.contains(&"fr_FR-siwis-medium".to_string()));
     }
 
     #[test]

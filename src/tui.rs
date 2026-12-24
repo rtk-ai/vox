@@ -28,13 +28,29 @@ enum Screen {
     Backend,
     Voice,
     Language,
-    Style,
+    SttModel,
     Volume,
     Test,
 }
 
 const VOLUME_PRESETS: &[&str] = &["0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0"];
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+const QWEN_MODELS: &[&str] = &[
+    "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+    "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+    "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+];
+
+const STT_MODELS: &[&str] = &[
+    "openai/whisper-tiny",
+    "openai/whisper-base",
+    "openai/whisper-small",
+    "openai/whisper-medium",
+    "openai/whisper-large-v3-turbo",
+    "distil-whisper/distil-large-v3",
+];
 
 struct BackendMeta {
     name: &'static str,
@@ -216,8 +232,8 @@ struct App {
     voice_idx: usize,
     languages: Vec<&'static str>,
     lang_idx: usize,
-    styles: Vec<&'static str>,
-    style_idx: usize,
+    stt_models: Vec<&'static str>,
+    stt_idx: usize,
     volume_idx: usize,
     status: String,
     status_kind: StatusKind,
@@ -231,9 +247,10 @@ impl App {
         let prefs = db::get_preferences(&conn)?;
 
         #[allow(unused_mut)]
-        let mut backends = vec!["pocket", "piper", "qwen-native"];
+        let mut backends = vec!["pocket", "piper"];
         #[cfg(feature = "kokoro")]
         backends.push("kokoro");
+        backends.push("qwen-native");
         #[cfg(target_os = "macos")]
         backends.push("say");
 
@@ -250,25 +267,20 @@ impl App {
             .and_then(|l| languages.iter().position(|x| *x == l))
             .unwrap_or(0);
 
-        let styles = vec![
-            "(default)",
-            "calm",
-            "energetic",
-            "warm",
-            "authoritative",
-            "cheerful",
-            "serious",
-        ];
-        let style_idx = prefs
-            .style
-            .as_deref()
-            .and_then(|s| styles.iter().position(|x| *x == s))
-            .unwrap_or(0);
+        let stt_models: Vec<&str> = STT_MODELS.to_vec();
+        let current_stt = prefs.stt_model.as_deref().unwrap_or("openai/whisper-base");
+        let stt_idx = stt_models
+            .iter()
+            .position(|s| *s == current_stt)
+            .unwrap_or(1);
 
         let voices = Self::load_voices(backends[backend_idx]);
-        let voice_idx = prefs
-            .voice
-            .as_deref()
+        let preferred_entry = if backends[backend_idx] == "qwen-native" {
+            prefs.model.as_deref().or(prefs.voice.as_deref())
+        } else {
+            prefs.voice.as_deref()
+        };
+        let voice_idx = preferred_entry
             .and_then(|v| voices.iter().position(|x| x == v))
             .unwrap_or(0);
 
@@ -282,10 +294,11 @@ impl App {
             voice_idx,
             languages,
             lang_idx,
-            styles,
-            style_idx,
+            stt_models,
+            stt_idx,
             volume_idx,
-            status: "Ready — pick a backend & voice, press T to preview, S to save.".into(),
+            status: "Ready — pick a backend, voice/model & STT model, press T to test, S to save."
+                .into(),
             status_kind: StatusKind::Info,
             running: None,
             should_quit: false,
@@ -293,6 +306,17 @@ impl App {
     }
 
     fn load_voices(backend_name: &str) -> Vec<String> {
+        if backend_name == "qwen-native" {
+            let mut items: Vec<String> = QWEN_MODELS.iter().map(|m| m.to_string()).collect();
+            if let Ok(clones) = backend::get_backend(backend_name).and_then(|b| b.list_voices()) {
+                for v in clones {
+                    if !v.starts_with('(') && !items.contains(&v) {
+                        items.push(v);
+                    }
+                }
+            }
+            return items;
+        }
         backend::get_backend(backend_name)
             .and_then(|b| b.list_voices())
             .unwrap_or_else(|_| vec!["(default)".into()])
@@ -308,12 +332,23 @@ impl App {
 
     fn selected_voice(&self) -> Option<&str> {
         let v = self.voices.get(self.voice_idx).map(|s| s.as_str())?;
-        if v.starts_with('(') { None } else { Some(v) }
+        if v.starts_with('(') || QWEN_MODELS.contains(&v) {
+            None
+        } else {
+            Some(v)
+        }
     }
 
-    fn selected_style(&self) -> Option<&str> {
-        let s = self.styles[self.style_idx];
-        if s == "(default)" { None } else { Some(s) }
+    fn selected_qwen_model(&self) -> Option<&str> {
+        if self.selected_backend() != "qwen-native" {
+            return None;
+        }
+        let v = self.voices.get(self.voice_idx).map(|s| s.as_str())?;
+        QWEN_MODELS.contains(&v).then_some(v)
+    }
+
+    fn selected_stt_model(&self) -> &str {
+        self.stt_models[self.stt_idx]
     }
 
     fn selected_volume(&self) -> f32 {
@@ -325,7 +360,7 @@ impl App {
             Screen::Backend => self.backends.len(),
             Screen::Voice => self.voices.len(),
             Screen::Language => self.languages.len(),
-            Screen::Style => self.styles.len(),
+            Screen::SttModel => self.stt_models.len(),
             Screen::Volume => VOLUME_PRESETS.len(),
             Screen::Test => 2,
         }
@@ -336,7 +371,7 @@ impl App {
             Screen::Backend => self.backend_idx,
             Screen::Voice => self.voice_idx,
             Screen::Language => self.lang_idx,
-            Screen::Style => self.style_idx,
+            Screen::SttModel => self.stt_idx,
             Screen::Volume => self.volume_idx,
             Screen::Test => 0,
         }
@@ -351,7 +386,7 @@ impl App {
             }
             Screen::Voice => self.voice_idx = idx,
             Screen::Language => self.lang_idx = idx,
-            Screen::Style => self.style_idx = idx,
+            Screen::SttModel => self.stt_idx = idx,
             Screen::Volume => self.volume_idx = idx,
             Screen::Test => {}
         }
@@ -376,8 +411,8 @@ impl App {
         self.screen = match self.screen {
             Screen::Backend => Screen::Voice,
             Screen::Voice => Screen::Language,
-            Screen::Language => Screen::Style,
-            Screen::Style => Screen::Volume,
+            Screen::Language => Screen::SttModel,
+            Screen::SttModel => Screen::Volume,
             Screen::Volume => Screen::Test,
             Screen::Test => Screen::Backend,
         };
@@ -388,8 +423,8 @@ impl App {
             Screen::Backend => Screen::Test,
             Screen::Voice => Screen::Backend,
             Screen::Language => Screen::Voice,
-            Screen::Style => Screen::Language,
-            Screen::Volume => Screen::Style,
+            Screen::SttModel => Screen::Language,
+            Screen::Volume => Screen::SttModel,
             Screen::Test => Screen::Volume,
         };
     }
@@ -401,7 +436,7 @@ impl App {
         let backend_name = self.selected_backend().to_string();
         let lang = self.selected_lang().to_string();
         let voice = self.selected_voice().map(String::from);
-        let style = self.selected_style().map(String::from);
+        let qwen_model = self.selected_qwen_model().map(String::from);
         let volume = self.selected_volume();
         let text = match lang.as_str() {
             "fr" => "Bonjour, ceci est un test de synthese vocale.",
@@ -427,8 +462,8 @@ impl App {
         if let Some(ref v) = voice {
             cmd.args(["-v", v]);
         }
-        if let Some(ref s) = style {
-            cmd.args(["--style", s]);
+        if let Some(ref m) = qwen_model {
+            cmd.args(["-m", m]);
         }
         cmd.arg(text)
             .stdin(Stdio::null())
@@ -534,17 +569,21 @@ impl App {
         let conn = db::open()?;
         db::set_preference(&conn, "backend", self.selected_backend())?;
         db::set_preference(&conn, "lang", self.selected_lang())?;
+        db::set_preference(&conn, "stt_model", self.selected_stt_model())?;
         if let Some(v) = self.selected_voice() {
             db::set_preference(&conn, "voice", v)?;
         }
-        if let Some(s) = self.selected_style() {
-            db::set_preference(&conn, "style", s)?;
+        if let Some(m) = self.selected_qwen_model() {
+            db::set_preference(&conn, "model", m)?;
         }
         self.status = format!(
-            "✓ Saved (backend={}, lang={}, voice={}).",
+            "✓ Saved (backend={}, lang={}, stt={}).",
             self.selected_backend(),
             self.selected_lang(),
-            self.selected_voice().unwrap_or("default")
+            self.selected_stt_model()
+                .rsplit('/')
+                .next()
+                .unwrap_or(self.selected_stt_model())
         );
         self.status_kind = StatusKind::Success;
         Ok(())
@@ -690,20 +729,25 @@ fn draw(frame: &mut Frame, app: &App) {
         app.screen == Screen::Backend,
     );
 
+    let voice_title = if app.selected_backend() == "qwen-native" {
+        "2 Model / Clone"
+    } else {
+        "2 Voice"
+    };
     let voice_items: Vec<&str> = app.voices.iter().map(|s| s.as_str()).collect();
     render_scrollable_list(
         frame,
         top_cols[1],
-        "2 Voice",
+        voice_title,
         &voice_items,
         app.voice_idx,
         app.screen == Screen::Voice,
     );
 
     let bot_cols = Layout::horizontal([
-        Constraint::Percentage(32),
-        Constraint::Percentage(38),
-        Constraint::Percentage(30),
+        Constraint::Percentage(22),
+        Constraint::Percentage(54),
+        Constraint::Percentage(24),
     ])
     .split(left_rows[1]);
 
@@ -719,10 +763,10 @@ fn draw(frame: &mut Frame, app: &App) {
     render_scrollable_list(
         frame,
         bot_cols[1],
-        "4 Style",
-        &app.styles,
-        app.style_idx,
-        app.screen == Screen::Style,
+        "4 STT (Whisper)",
+        &app.stt_models,
+        app.stt_idx,
+        app.screen == Screen::SttModel,
     );
 
     render_scrollable_list(
@@ -786,6 +830,10 @@ fn draw(frame: &mut Frame, app: &App) {
     } else {
         Style::default().fg(Color::DarkGray)
     };
+    let active_entry = app
+        .selected_qwen_model()
+        .or_else(|| app.selected_voice())
+        .unwrap_or("(default)");
     let summary_lines = vec![
         Line::from(vec![
             Span::styled("Backend  ", Style::default().fg(Color::DarkGray)),
@@ -793,9 +841,16 @@ fn draw(frame: &mut Frame, app: &App) {
         ]),
         Line::from(vec![
             Span::styled("Voice    ", Style::default().fg(Color::DarkGray)),
+            Span::styled(active_entry, Style::default().fg(Color::White)),
+        ]),
+        Line::from(vec![
+            Span::styled("STT      ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                app.selected_voice().unwrap_or("(default)"),
-                Style::default().fg(Color::White),
+                app.selected_stt_model()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(app.selected_stt_model()),
+                Style::default().fg(Color::Cyan),
             ),
         ]),
         Line::from(vec![
@@ -991,7 +1046,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) ->
                 KeyCode::Char('1') => app.screen = Screen::Backend,
                 KeyCode::Char('2') => app.screen = Screen::Voice,
                 KeyCode::Char('3') => app.screen = Screen::Language,
-                KeyCode::Char('4') => app.screen = Screen::Style,
+                KeyCode::Char('4') => app.screen = Screen::SttModel,
                 KeyCode::Char('5') => app.screen = Screen::Volume,
                 KeyCode::Char('6') => app.screen = Screen::Test,
                 KeyCode::Char('t') | KeyCode::Enter if app.screen == Screen::Test => {
