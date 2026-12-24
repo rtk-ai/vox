@@ -30,6 +30,112 @@ enum Screen {
 
 const VOLUME_PRESETS: &[&str] = &["0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0"];
 
+struct BackendMeta {
+    name: &'static str,
+    speed: u8,
+    quality: u8,
+    cpu: u8,
+    gpu: u8,
+    gpu_note: &'static str,
+    langs: &'static str,
+    size: &'static str,
+}
+
+fn backend_meta(name: &str) -> BackendMeta {
+    match name {
+        "pocket" => BackendMeta {
+            name: "pocket",
+            speed: 5,
+            quality: 4,
+            cpu: 5,
+            gpu: 0,
+            gpu_note: "CPU only",
+            langs: "English (default)",
+            size: "~100M",
+        },
+        "piper" => BackendMeta {
+            name: "piper",
+            speed: 5,
+            quality: 3,
+            cpu: 5,
+            gpu: 0,
+            gpu_note: "CPU only",
+            langs: "Multilingual (non-EN)",
+            size: "~60 MB/voice",
+        },
+        "qwen-native" => {
+            let gpu_note = if cfg!(feature = "metal") {
+                "Metal active"
+            } else if cfg!(feature = "cuda") {
+                "CUDA active"
+            } else {
+                "GPU rec."
+            };
+            BackendMeta {
+                name: "qwen-native",
+                speed: if cfg!(any(feature = "metal", feature = "cuda")) {
+                    4
+                } else {
+                    2
+                },
+                quality: 5,
+                cpu: 2,
+                gpu: 5,
+                gpu_note,
+                langs: "Multilingual + Cloning",
+                size: "~0.6B",
+            }
+        }
+        "kokoro" => BackendMeta {
+            name: "kokoro",
+            speed: 4,
+            quality: 5,
+            cpu: 4,
+            gpu: 1,
+            gpu_note: "ONNX CPU",
+            langs: "English / Multi",
+            size: "82M",
+        },
+        "say" => BackendMeta {
+            name: "say",
+            speed: 5,
+            quality: 2,
+            cpu: 5,
+            gpu: 0,
+            gpu_note: "macOS OS",
+            langs: "System voices",
+            size: "0 MB",
+        },
+        _ => BackendMeta {
+            name: "unknown",
+            speed: 3,
+            quality: 3,
+            cpu: 3,
+            gpu: 0,
+            gpu_note: "-",
+            langs: "-",
+            size: "-",
+        },
+    }
+}
+
+fn star_spans(label: &'static str, rating: u8, note: Option<&'static str>) -> Line<'static> {
+    let filled = "★".repeat(rating.min(5) as usize);
+    let empty = "☆".repeat(5usize.saturating_sub(rating.min(5) as usize));
+    let mut spans = vec![
+        Span::styled(label, Style::default().fg(Color::DarkGray)),
+        Span::styled(filled, Style::default().fg(Color::Yellow)),
+        Span::styled(empty, Style::default().fg(Color::DarkGray)),
+    ];
+    if let Some(n) = note {
+        spans.push(Span::styled(
+            format!(" {n}"),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    Line::from(spans)
+}
+
 struct App {
     screen: Screen,
     backends: Vec<&'static str>,
@@ -50,18 +156,13 @@ impl App {
         let conn = db::open()?;
         let prefs = db::get_preferences(&conn)?;
 
-        // Every backend this build can run, the defaults first. The first
-        // word of each line is the name stored as the preference.
+        // Every backend this build can run, the defaults first.
         #[allow(unused_mut)]
-        let mut backends = vec![
-            "pocket       English, default        CPU",
-            "piper        other languages, default  CPU",
-            "qwen-native  voice cloning           GPU if the build has one",
-        ];
+        let mut backends = vec!["pocket", "piper", "qwen-native"];
         #[cfg(feature = "kokoro")]
-        backends.push("kokoro       English                 CPU");
+        backends.push("kokoro");
         #[cfg(target_os = "macos")]
-        backends.push("say          macOS system voices");
+        backends.push("say");
 
         let current_backend = prefs.backend.as_deref().unwrap_or(config::DEFAULT_BACKEND);
         let backend_idx = backends
@@ -349,14 +450,14 @@ fn draw(frame: &mut Frame, app: &App) {
         outer[0],
     );
 
-    // Main area: 6 columns
+    // Main area: 6 columns (wider Config/Ratings panel on the right)
     let cols = Layout::horizontal([
-        Constraint::Percentage(18),
-        Constraint::Percentage(22),
-        Constraint::Percentage(12),
-        Constraint::Percentage(16),
-        Constraint::Percentage(12),
-        Constraint::Percentage(20),
+        Constraint::Percentage(15),
+        Constraint::Percentage(23),
+        Constraint::Percentage(10),
+        Constraint::Percentage(14),
+        Constraint::Percentage(10),
+        Constraint::Percentage(28),
     ])
     .split(outer[1]);
 
@@ -418,11 +519,21 @@ fn draw(frame: &mut Frame, app: &App) {
         cols[4],
     );
 
-    // Summary + actions
+    // Summary + backend star ratings + actions
+    let meta = backend_meta(app.selected_backend());
     let summary = vec![
         Line::from(vec![
             Span::styled("Backend: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(app.selected_backend(), Style::default().fg(Color::White)),
+            Span::styled(
+                meta.name,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ({})", meta.size),
+                Style::default().fg(Color::DarkGray),
+            ),
         ]),
         Line::from(vec![
             Span::styled("Voice:   ", Style::default().fg(Color::DarkGray)),
@@ -448,6 +559,15 @@ fn draw(frame: &mut Frame, app: &App) {
                 format!("{}x", VOLUME_PRESETS[app.volume_idx]),
                 Style::default().fg(Color::White),
             ),
+        ]),
+        Line::from(""),
+        star_spans("Speed:   ", meta.speed, None),
+        star_spans("Quality: ", meta.quality, None),
+        star_spans("CPU:     ", meta.cpu, None),
+        star_spans("GPU:     ", meta.gpu, Some(meta.gpu_note)),
+        Line::from(vec![
+            Span::styled("Scope:   ", Style::default().fg(Color::DarkGray)),
+            Span::styled(meta.langs, Style::default().fg(Color::White)),
         ]),
         Line::from(""),
         Line::from(Span::styled(
