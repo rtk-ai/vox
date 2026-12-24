@@ -1,7 +1,8 @@
 //! Interactive TUI for human users to configure vox.
 //!
-//! Launched via `vox setup`. Provides a menu to select backend, voice, language,
-//! style, and test speech in real-time. AI agents use CLI flags instead.
+//! Launched via `vox setup`. Provides a modern 2-pane interface with rounded
+//! cards, scrollable lists, Speed/Quality/CPU/GPU star ratings, and an in-TUI
+//! modal for live model downloads and voice previews.
 
 use std::io::{self, Read, Stdout};
 use std::process::{Child, Command, Stdio};
@@ -16,11 +17,12 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
+use crate::accel::Acceleration;
 use crate::backend;
 use crate::config;
 use crate::db;
 
-/// All screens in the TUI.
+/// All focusable panels in the TUI.
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Backend,
@@ -32,9 +34,11 @@ enum Screen {
 }
 
 const VOLUME_PRESETS: &[&str] = &["0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0"];
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 struct BackendMeta {
     name: &'static str,
+    tagline: &'static str,
     speed: u8,
     quality: u8,
     cpu: u8,
@@ -48,6 +52,7 @@ fn backend_meta(name: &str) -> BackendMeta {
     match name {
         "pocket" => BackendMeta {
             name: "pocket",
+            tagline: "Kyutai FlowLM — ultra-fast CPU voice",
             speed: 5,
             quality: 4,
             cpu: 5,
@@ -58,6 +63,7 @@ fn backend_meta(name: &str) -> BackendMeta {
         },
         "piper" => BackendMeta {
             name: "piper",
+            tagline: "VITS ONNX — lightweight multilingual",
             speed: 5,
             quality: 3,
             cpu: 5,
@@ -76,6 +82,7 @@ fn backend_meta(name: &str) -> BackendMeta {
             };
             BackendMeta {
                 name: "qwen-native",
+                tagline: "Qwen3-TTS — expressive + voice cloning",
                 speed: if cfg!(any(feature = "metal", feature = "cuda")) {
                     4
                 } else {
@@ -91,6 +98,7 @@ fn backend_meta(name: &str) -> BackendMeta {
         }
         "kokoro" => BackendMeta {
             name: "kokoro",
+            tagline: "Kokoro-82M — natural open-weights TTS",
             speed: 4,
             quality: 5,
             cpu: 4,
@@ -101,6 +109,7 @@ fn backend_meta(name: &str) -> BackendMeta {
         },
         "say" => BackendMeta {
             name: "say",
+            tagline: "macOS native speech synthesizer",
             speed: 5,
             quality: 2,
             cpu: 5,
@@ -111,6 +120,7 @@ fn backend_meta(name: &str) -> BackendMeta {
         },
         _ => BackendMeta {
             name: "unknown",
+            tagline: "Custom backend",
             speed: 3,
             quality: 3,
             cpu: 3,
@@ -122,7 +132,7 @@ fn backend_meta(name: &str) -> BackendMeta {
     }
 }
 
-fn star_spans(label: &'static str, rating: u8, note: Option<&'static str>) -> Line<'static> {
+fn star_line(label: &'static str, rating: u8, note: Option<&'static str>) -> Line<'static> {
     let filled = "★".repeat(rating.min(5) as usize);
     let empty = "☆".repeat(5usize.saturating_sub(rating.min(5) as usize));
     let mut spans = vec![
@@ -131,15 +141,15 @@ fn star_spans(label: &'static str, rating: u8, note: Option<&'static str>) -> Li
         Span::styled(empty, Style::default().fg(Color::DarkGray)),
     ];
     if let Some(n) = note {
-        spans.push(Span::styled(
-            format!(" {n}"),
-            Style::default().fg(Color::Cyan),
-        ));
+        let color = if n.contains("active") {
+            Color::Green
+        } else {
+            Color::Cyan
+        };
+        spans.push(Span::styled(format!("  {n}"), Style::default().fg(color)));
     }
     Line::from(spans)
 }
-
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 struct RunningTask {
     backend: String,
@@ -192,6 +202,12 @@ fn extract_percent(line: &str) -> Option<u16> {
     None
 }
 
+enum StatusKind {
+    Info,
+    Success,
+    Error,
+}
+
 struct App {
     screen: Screen,
     backends: Vec<&'static str>,
@@ -204,6 +220,7 @@ struct App {
     style_idx: usize,
     volume_idx: usize,
     status: String,
+    status_kind: StatusKind,
     running: Option<RunningTask>,
     should_quit: bool,
 }
@@ -213,7 +230,6 @@ impl App {
         let conn = db::open()?;
         let prefs = db::get_preferences(&conn)?;
 
-        // Every backend this build can run, the defaults first.
         #[allow(unused_mut)]
         let mut backends = vec!["pocket", "piper", "qwen-native"];
         #[cfg(feature = "kokoro")]
@@ -224,7 +240,7 @@ impl App {
         let current_backend = prefs.backend.as_deref().unwrap_or(config::DEFAULT_BACKEND);
         let backend_idx = backends
             .iter()
-            .position(|b| b.split_whitespace().next() == Some(current_backend))
+            .position(|b| *b == current_backend)
             .unwrap_or(0);
 
         let languages: Vec<&str> = config::SUPPORTED_LANGS.to_vec();
@@ -249,14 +265,7 @@ impl App {
             .and_then(|s| styles.iter().position(|x| *x == s))
             .unwrap_or(0);
 
-        // The name is the first word of the label.
-        let voices = Self::load_voices(
-            backends[backend_idx]
-                .split_whitespace()
-                .next()
-                .unwrap_or(config::DEFAULT_BACKEND),
-        );
-
+        let voices = Self::load_voices(backends[backend_idx]);
         let voice_idx = prefs
             .voice
             .as_deref()
@@ -276,7 +285,8 @@ impl App {
             styles,
             style_idx,
             volume_idx,
-            status: "Arrow keys to navigate, Enter to select, Tab to switch section, T to test, S to save, Q to quit".into(),
+            status: "Ready — pick a backend & voice, press T to preview, S to save.".into(),
+            status_kind: StatusKind::Info,
             running: None,
             should_quit: false,
         })
@@ -289,11 +299,7 @@ impl App {
     }
 
     fn selected_backend(&self) -> &str {
-        // Extract backend name (first word before spaces)
         self.backends[self.backend_idx]
-            .split_whitespace()
-            .next()
-            .unwrap_or("say")
     }
 
     fn selected_lang(&self) -> &str {
@@ -340,11 +346,7 @@ impl App {
         match self.screen {
             Screen::Backend => {
                 self.backend_idx = idx;
-                let name = self.backends[idx]
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("say");
-                self.voices = Self::load_voices(name);
+                self.voices = Self::load_voices(self.backends[idx]);
                 self.voice_idx = 0;
             }
             Screen::Voice => self.voice_idx = idx,
@@ -414,6 +416,7 @@ impl App {
             Ok(p) => p,
             Err(e) => {
                 self.status = format!("Error: cannot locate vox binary: {e}");
+                self.status_kind = StatusKind::Error;
                 return;
             }
         };
@@ -436,6 +439,7 @@ impl App {
             Ok(c) => c,
             Err(e) => {
                 self.status = format!("Error starting test: {e}");
+                self.status_kind = StatusKind::Error;
                 return;
             }
         };
@@ -470,6 +474,7 @@ impl App {
         }
 
         self.status = format!("Downloading / speaking with {backend_name}...");
+        self.status_kind = StatusKind::Info;
         self.running = Some(RunningTask {
             backend: backend_name,
             child,
@@ -498,18 +503,20 @@ impl App {
             }
         }
         if let Ok(Some(exit)) = task.child.try_wait() {
-            // Drain any remaining lines after process exit.
             while let Ok(line) = task.rx.try_recv() {
                 task.logs.push(line);
             }
             let last_msg = task.logs.last().cloned().unwrap_or_default();
-            self.status = if exit.success() {
-                format!("Test complete ({}).", task.backend)
+            if exit.success() {
+                self.status = format!("✓ Test complete ({}).", task.backend);
+                self.status_kind = StatusKind::Success;
             } else if !last_msg.is_empty() {
-                format!("Error: {last_msg}")
+                self.status = format!("✗ {last_msg}");
+                self.status_kind = StatusKind::Error;
             } else {
-                format!("Test failed ({exit}).")
-            };
+                self.status = format!("✗ Test failed ({exit}).");
+                self.status_kind = StatusKind::Error;
+            }
             self.running = None;
         }
     }
@@ -519,6 +526,7 @@ impl App {
             let _ = task.child.kill();
             let _ = task.child.wait();
             self.status = format!("Cancelled ({}).", task.backend);
+            self.status_kind = StatusKind::Info;
         }
     }
 
@@ -532,27 +540,51 @@ impl App {
         if let Some(s) = self.selected_style() {
             db::set_preference(&conn, "style", s)?;
         }
-        self.status = "Preferences saved.".into();
+        self.status = format!(
+            "✓ Saved (backend={}, lang={}, voice={}).",
+            self.selected_backend(),
+            self.selected_lang(),
+            self.selected_voice().unwrap_or("default")
+        );
+        self.status_kind = StatusKind::Success;
         Ok(())
     }
 }
 
-fn render_list<'a>(title: &'a str, items: &[&str], selected: usize, active: bool) -> List<'a> {
-    let items: Vec<ListItem> = items
+fn render_scrollable_list(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    items: &[&str],
+    selected: usize,
+    active: bool,
+) {
+    let count = if items.is_empty() {
+        String::new()
+    } else {
+        format!(" {}/{} ", selected + 1, items.len())
+    };
+
+    let list_items: Vec<ListItem> = items
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let marker = if i == selected { "> " } else { "  " };
-            let style = if i == selected && active {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
+            if i == selected && active {
+                ListItem::new(format!(" ▸ {item}")).style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else if i == selected {
-                Style::default().fg(Color::White)
+                ListItem::new(format!(" ▸ {item}")).style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            ListItem::new(format!("{marker}{item}")).style(style)
+                ListItem::new(format!("   {item}")).style(Style::default().fg(Color::Gray))
+            }
         })
         .collect();
 
@@ -561,185 +593,291 @@ fn render_list<'a>(title: &'a str, items: &[&str], selected: usize, active: bool
     } else {
         Style::default().fg(Color::DarkGray)
     };
+    let title_style = if active {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
 
-    List::new(items).block(
-        Block::bordered()
-            .title(format!(" {title} "))
-            .border_style(border_style),
-    )
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(Span::styled(format!(" {title} "), title_style))
+        .title_bottom(
+            Line::from(Span::styled(count, Style::default().fg(Color::DarkGray))).right_aligned(),
+        );
+
+    let list = List::new(list_items).block(block);
+    let mut state = ListState::default();
+    if !items.is_empty() {
+        state.select(Some(selected.min(items.len() - 1)));
+    }
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn draw(frame: &mut Frame, app: &App) {
     let outer = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(0),
+        Constraint::Length(3),
+        Constraint::Min(10),
         Constraint::Length(3),
     ])
     .split(frame.area());
 
-    // Title
-    frame.render_widget(
-        Paragraph::new(" vox setup — interactive voice configuration").style(
+    // --- Header bar ---
+    let (accel_label, accel_color) = match Acceleration::current() {
+        Acceleration::Metal => (" ⚡ Metal GPU ", Color::Green),
+        Acceleration::Cuda => (" ⚡ CUDA GPU ", Color::Green),
+        Acceleration::Cpu => (" 🖥 CPU ", Color::Yellow),
+    };
+    let header_block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let header_inner = header_block.inner(outer[0]);
+    frame.render_widget(header_block, outer[0]);
+
+    let header_cols = Layout::horizontal([
+        Constraint::Min(20),
+        Constraint::Length(accel_label.chars().count() as u16 + 2),
+    ])
+    .split(header_inner);
+
+    let header_left = Line::from(vec![
+        Span::styled(
+            " vox setup ",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        outer[0],
+        Span::styled(
+            format!("v{}  ", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled("Voice & Model Studio", Style::default().fg(Color::Gray)),
+    ]);
+    frame.render_widget(Paragraph::new(header_left), header_cols[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            accel_label,
+            Style::default()
+                .fg(Color::Black)
+                .bg(accel_color)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .right_aligned(),
+        header_cols[1],
     );
 
-    // Main area: 6 columns (wider Config/Ratings panel on the right)
-    let cols = Layout::horizontal([
-        Constraint::Percentage(15),
-        Constraint::Percentage(23),
-        Constraint::Percentage(10),
-        Constraint::Percentage(14),
-        Constraint::Percentage(10),
-        Constraint::Percentage(28),
-    ])
-    .split(outer[1]);
+    // --- Main 2-pane body (Left selectors 58% | Right inspector 42%) ---
+    let body = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(outer[1]);
 
-    // Backend list
+    // Left pane: top row (Backend + Voice), bottom row (Language + Style + Volume)
+    let left_rows =
+        Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).split(body[0]);
+
+    let top_cols = Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(left_rows[0]);
+
     let backend_items: Vec<&str> = app.backends.to_vec();
-    frame.render_widget(
-        render_list(
-            "Backend",
-            &backend_items,
-            app.backend_idx,
-            app.screen == Screen::Backend,
-        ),
-        cols[0],
+    render_scrollable_list(
+        frame,
+        top_cols[0],
+        "1 Backend",
+        &backend_items,
+        app.backend_idx,
+        app.screen == Screen::Backend,
     );
 
-    // Voice list
     let voice_items: Vec<&str> = app.voices.iter().map(|s| s.as_str()).collect();
-    frame.render_widget(
-        render_list(
-            "Voice",
-            &voice_items,
-            app.voice_idx,
-            app.screen == Screen::Voice,
-        ),
-        cols[1],
+    render_scrollable_list(
+        frame,
+        top_cols[1],
+        "2 Voice",
+        &voice_items,
+        app.voice_idx,
+        app.screen == Screen::Voice,
     );
 
-    // Language list
-    frame.render_widget(
-        render_list(
-            "Language",
-            &app.languages,
-            app.lang_idx,
-            app.screen == Screen::Language,
-        ),
-        cols[2],
+    let bot_cols = Layout::horizontal([
+        Constraint::Percentage(32),
+        Constraint::Percentage(38),
+        Constraint::Percentage(30),
+    ])
+    .split(left_rows[1]);
+
+    render_scrollable_list(
+        frame,
+        bot_cols[0],
+        "3 Lang",
+        &app.languages,
+        app.lang_idx,
+        app.screen == Screen::Language,
     );
 
-    // Style list
-    frame.render_widget(
-        render_list(
-            "Style",
-            &app.styles,
-            app.style_idx,
-            app.screen == Screen::Style,
-        ),
-        cols[3],
+    render_scrollable_list(
+        frame,
+        bot_cols[1],
+        "4 Style",
+        &app.styles,
+        app.style_idx,
+        app.screen == Screen::Style,
     );
 
-    // Volume list
-    let volume_items: Vec<&str> = VOLUME_PRESETS.to_vec();
-    frame.render_widget(
-        render_list(
-            "Volume",
-            &volume_items,
-            app.volume_idx,
-            app.screen == Screen::Volume,
-        ),
-        cols[4],
+    render_scrollable_list(
+        frame,
+        bot_cols[2],
+        "5 Volume",
+        VOLUME_PRESETS,
+        app.volume_idx,
+        app.screen == Screen::Volume,
     );
 
-    // Summary + backend star ratings + actions
+    // --- Right pane: Model Profile card + Active Config / Actions card ---
+    let right_rows =
+        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(body[1]);
+
     let meta = backend_meta(app.selected_backend());
-    let summary = vec![
+    let profile_lines = vec![
         Line::from(vec![
-            Span::styled("Backend: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 meta.name,
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!(" ({})", meta.size),
-                Style::default().fg(Color::DarkGray),
+            Span::styled(format!("  {}", meta.size), Style::default().fg(Color::Cyan)),
+        ]),
+        Line::from(Span::styled(meta.tagline, Style::default().fg(Color::Gray))),
+        Line::from(""),
+        star_line("Speed    ", meta.speed, None),
+        star_line("Quality  ", meta.quality, None),
+        star_line("CPU      ", meta.cpu, None),
+        star_line("GPU      ", meta.gpu, Some(meta.gpu_note)),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Scope    ", Style::default().fg(Color::DarkGray)),
+            Span::styled(meta.langs, Style::default().fg(Color::White)),
+        ]),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(profile_lines)
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .padding(Padding::horizontal(1))
+                    .title(Span::styled(
+                        " Model Profile ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .border_style(Style::default().fg(Color::DarkGray)),
             ),
+        right_rows[0],
+    );
+
+    let active_test = app.screen == Screen::Test;
+    let cfg_border = if active_test {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let summary_lines = vec![
+        Line::from(vec![
+            Span::styled("Backend  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(app.selected_backend(), Style::default().fg(Color::White)),
         ]),
         Line::from(vec![
-            Span::styled("Voice:   ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Voice    ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 app.selected_voice().unwrap_or("(default)"),
                 Style::default().fg(Color::White),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Lang:    ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Lang     ", Style::default().fg(Color::DarkGray)),
             Span::styled(app.selected_lang(), Style::default().fg(Color::White)),
-        ]),
-        Line::from(vec![
-            Span::styled("Style:   ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                app.selected_style().unwrap_or("(default)"),
-                Style::default().fg(Color::White),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Volume:  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("   Vol ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 format!("{}x", VOLUME_PRESETS[app.volume_idx]),
                 Style::default().fg(Color::White),
             ),
         ]),
         Line::from(""),
-        star_spans("Speed:   ", meta.speed, None),
-        star_spans("Quality: ", meta.quality, None),
-        star_spans("CPU:     ", meta.cpu, None),
-        star_spans("GPU:     ", meta.gpu, Some(meta.gpu_note)),
         Line::from(vec![
-            Span::styled("Scope:   ", Style::default().fg(Color::DarkGray)),
-            Span::styled(meta.langs, Style::default().fg(Color::White)),
+            Span::styled(
+                " T Test ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                " S Save ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                " Q Quit ",
+                Style::default().fg(Color::White).bg(Color::DarkGray),
+            ),
         ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "[T] Test  [S] Save  [Q] Quit",
-            Style::default().fg(Color::Green),
-        )),
     ];
 
-    let active_test = app.screen == Screen::Test;
-    let border_style = if active_test {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-
     frame.render_widget(
-        Paragraph::new(summary).block(
+        Paragraph::new(summary_lines).block(
             Block::bordered()
-                .title(" Config ")
-                .border_style(border_style),
+                .border_type(BorderType::Rounded)
+                .padding(Padding::horizontal(1))
+                .title(Span::styled(
+                    " 6 Preview & Save ",
+                    if active_test {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    },
+                ))
+                .border_style(cfg_border),
         ),
-        cols[5],
+        right_rows[1],
     );
 
-    // Status bar
+    // --- Footer status + keybinds ---
+    let status_color = match app.status_kind {
+        StatusKind::Info => Color::Gray,
+        StatusKind::Success => Color::Green,
+        StatusKind::Error => Color::Red,
+    };
+    let footer_block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title_bottom(
+            Line::from(Span::styled(
+                " ↑↓/jk move · Tab/hl panel · 1-6 jump · T test · S save · Q quit ",
+                Style::default().fg(Color::DarkGray),
+            ))
+            .right_aligned(),
+        );
     frame.render_widget(
-        Paragraph::new(app.status.as_str()).block(
-            Block::bordered()
-                .title(" Status ")
-                .border_style(Style::default().fg(Color::DarkGray)),
-        ),
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {}", app.status),
+            Style::default().fg(status_color),
+        )))
+        .block(footer_block),
         outer[2],
     );
 
-    // Centered modal overlay while downloading / speaking inside the TUI
+    // --- Centered in-TUI download / synthesis modal ---
     if let Some(ref task) = app.running {
         let area = centered_rect(68, 12, frame.area());
         frame.render_widget(Clear, area);
@@ -751,7 +889,14 @@ fn draw(frame: &mut Frame, app: &App) {
             task.backend
         );
         let block = Block::bordered()
-            .title(title)
+            .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -766,7 +911,6 @@ fn draw(frame: &mut Frame, app: &App) {
         let (pct, label) = match task.progress {
             Some(p) => (p, format!("{p}%")),
             None => {
-                // Smooth animated indeterminate progress bar
                 let p = ((task.tick * 4) % 100) as u16;
                 (p, "Downloading / synthesizing...".to_string())
             }
@@ -789,7 +933,7 @@ fn draw(frame: &mut Frame, app: &App) {
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let h = height.min(area.height);
     let y = area.y + area.height.saturating_sub(h) / 2;
-    let w = (area.width * percent_x / 100).max(30).min(area.width);
+    let w = (area.width * percent_x / 100).max(34).min(area.width);
     let x = area.x + area.width.saturating_sub(w) / 2;
     Rect::new(x, y, w, h)
 }
@@ -844,13 +988,20 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) ->
                 KeyCode::Down | KeyCode::Char('j') => app.move_down(),
                 KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.next_screen(),
                 KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.prev_screen(),
+                KeyCode::Char('1') => app.screen = Screen::Backend,
+                KeyCode::Char('2') => app.screen = Screen::Voice,
+                KeyCode::Char('3') => app.screen = Screen::Language,
+                KeyCode::Char('4') => app.screen = Screen::Style,
+                KeyCode::Char('5') => app.screen = Screen::Volume,
+                KeyCode::Char('6') => app.screen = Screen::Test,
                 KeyCode::Char('t') | KeyCode::Enter if app.screen == Screen::Test => {
                     app.start_test_speak();
                 }
                 KeyCode::Char('t') => app.start_test_speak(),
                 KeyCode::Char('s') => {
                     if let Err(e) = app.save() {
-                        app.status = format!("Save error: {e}");
+                        app.status = format!("✗ Save error: {e}");
+                        app.status_kind = StatusKind::Error;
                     }
                 }
                 KeyCode::Enter => app.next_screen(),
