@@ -4,6 +4,7 @@
 //! style, and test speech in real-time. AI agents use CLI flags instead.
 
 use std::io::{self, Stdout};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::ExecutableCommand;
@@ -232,16 +233,18 @@ impl App {
         };
     }
 
-    fn test_speak(&mut self) {
-        self.status = format!("Speaking with {} ...", self.selected_backend());
+    fn test_speak(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
+        let backend_name = self.selected_backend().to_string();
+        let lang = self.selected_lang().to_string();
+        let voice = self.selected_voice().map(String::from);
         let opts = SpeakOptions {
-            voice: self.selected_voice().map(String::from),
-            lang: Some(self.selected_lang().to_string()),
+            voice: voice.clone(),
+            lang: Some(lang.clone()),
             style: self.selected_style().map(String::from),
             volume: self.selected_volume(),
             ..Default::default()
         };
-        let text = match self.selected_lang() {
+        let text = match lang.as_str() {
             "fr" => "Bonjour, ceci est un test de synthese vocale.",
             "es" => "Hola, esta es una prueba de sintesis de voz.",
             "de" => "Hallo, dies ist ein Test der Sprachsynthese.",
@@ -249,13 +252,36 @@ impl App {
             "zh" => "你好，这是语音合成测试。",
             _ => "Hello, this is a voice synthesis test.",
         };
-        match backend::get_backend(self.selected_backend()) {
+
+        // Suspend the alternate screen & raw mode so model download progress
+        // bars (hf-hub / piper / kokoro) and stderr logs render cleanly without
+        // corrupting the ratatui frame.
+        let _ = terminal::disable_raw_mode();
+        let _ = io::stdout().execute(LeaveAlternateScreen);
+        eprintln!(
+            "Testing {backend_name} (lang={lang}, voice={})...",
+            voice.as_deref().unwrap_or("default")
+        );
+
+        let outcome = match backend::get_backend(&backend_name) {
             Ok(b) => match b.speak(text, &opts) {
-                Ok(()) => self.status = "Test complete.".into(),
-                Err(e) => self.status = format!("Error: {e}"),
+                Ok(()) => "Test complete.".into(),
+                Err(e) => format!("Error: {e}"),
             },
-            Err(e) => self.status = format!("Backend error: {e}"),
+            Err(e) => format!("Backend error: {e}"),
+        };
+
+        // Resume TUI and force a full redraw so no stderr artifacts remain.
+        let _ = io::stdout().execute(EnterAlternateScreen);
+        let _ = terminal::enable_raw_mode();
+        let _ = terminal.clear();
+
+        // Drain any keypresses buffered while downloading/speaking.
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            let _ = event::read();
         }
+
+        self.status = outcome;
     }
 
     fn save(&mut self) -> Result<()> {
@@ -493,9 +519,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) ->
                 KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.next_screen(),
                 KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.prev_screen(),
                 KeyCode::Char('t') | KeyCode::Enter if app.screen == Screen::Test => {
-                    app.test_speak();
+                    app.test_speak(terminal);
                 }
-                KeyCode::Char('t') => app.test_speak(),
+                KeyCode::Char('t') => app.test_speak(terminal),
                 KeyCode::Char('s') => {
                     if let Err(e) = app.save() {
                         app.status = format!("Save error: {e}");
