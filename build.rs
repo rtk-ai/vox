@@ -16,12 +16,14 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
 
-    // OUT_DIR layout: <target>/<profile>/build/<crate>-<hash>/out
-    // Sibling crates' build artifacts live in <target>/<profile>/build/
+    // OUT_DIR layout:
+    //   Cargo < 1.100: <target>/<profile>/build/<crate>-<hash>/out
+    //   Cargo >= 1.100: <target>/<profile>/build/<crate>/<hash>/out
+    // Walk ancestors until we hit the `build` directory so both layouts work.
     let build_dir = out_dir
         .ancestors()
-        .nth(2)
-        .expect("OUT_DIR has unexpected layout");
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+        .expect("OUT_DIR has unexpected layout (no 'build' ancestor)");
 
     let espeak_data = wait_for_espeak_data(build_dir).unwrap_or_else(|| {
         panic!(
@@ -73,27 +75,34 @@ fn wait_for_espeak_data(build_dir: &Path) -> Option<PathBuf> {
 
 fn find_espeak_data(build_dir: &Path) -> Option<PathBuf> {
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(build_dir).ok()?.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with("espeak-rs-sys-") {
-            continue;
-        }
-        let candidate = entry
-            .path()
-            .join("out")
-            .join("share")
-            .join("espeak-ng-data");
+    let mut consider = |dir: &Path| {
+        let candidate = dir.join("out").join("share").join("espeak-ng-data");
         if !candidate.is_dir() {
-            continue;
+            return;
         }
-        let mtime = entry
+        let mtime = dir
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         match &newest {
             Some((t, _)) if *t >= mtime => {}
             _ => newest = Some((mtime, candidate)),
+        }
+    };
+
+    for entry in std::fs::read_dir(build_dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "espeak-rs-sys" {
+            // Cargo >= 1.100: build/espeak-rs-sys/<hash>/out/share/espeak-ng-data
+            if let Ok(sub) = std::fs::read_dir(entry.path()) {
+                for hash_entry in sub.flatten() {
+                    consider(&hash_entry.path());
+                }
+            }
+        } else if name_str.starts_with("espeak-rs-sys-") {
+            // Cargo < 1.100: build/espeak-rs-sys-<hash>/out/share/espeak-ng-data
+            consider(&entry.path());
         }
     }
     newest.map(|(_, p)| p)

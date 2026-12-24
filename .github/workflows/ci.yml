@@ -78,6 +78,9 @@ jobs:
         run: |
           echo "CFLAGS=/MD" >> $env:GITHUB_ENV
           echo "CXXFLAGS=/MD" >> $env:GITHUB_ENV
+          # Workaround for ort-sys 2.0.0-rc.12 on Cargo 1.100+ (build/<crate>/<hash>/out):
+          # ort-sys copies DirectML.dll into 3-levels-up/{examples,deps} without checking existence.
+          New-Item -ItemType Directory -Force -Path "target/debug/build/examples", "target/debug/build/deps" | Out-Null
 
       - name: Cache cargo
         uses: actions/cache@v6

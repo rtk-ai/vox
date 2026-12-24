@@ -103,6 +103,15 @@ jobs:
           sub-packages: '["nvcc", "cudart", "cudart-dev", "nvrtc", "nvrtc-dev"]'
           non-cuda-sub-packages: '["libcublas", "libcublas-dev", "libcurand", "libcurand-dev"]'
 
+      - name: Prepare Windows build directories
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          echo "CFLAGS=/MD" >> $env:GITHUB_ENV
+          echo "CXXFLAGS=/MD" >> $env:GITHUB_ENV
+          # Workaround for ort-sys 2.0.0-rc.12 on Cargo 1.100+
+          New-Item -ItemType Directory -Force -Path "target/${{ matrix.target }}/release/build/examples", "target/${{ matrix.target }}/release/build/deps" | Out-Null
+
       # nvcc drives the host compiler, and on Windows that is cl.exe, which the
       # runner does not place on PATH. Without this, candle-kernels fails with
       # "nvcc fatal : Cannot find compiler 'cl.exe' in PATH".
