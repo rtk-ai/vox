@@ -3,8 +3,11 @@
 //! Launched via `vox setup`. Provides a menu to select backend, voice, language,
 //! style, and test speech in real-time. AI agents use CLI flags instead.
 
-use std::io::{self, Stdout};
-use std::time::Duration;
+use std::io::{self, Read, Stdout};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::ExecutableCommand;
@@ -13,7 +16,7 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
-use crate::backend::{self, SpeakOptions};
+use crate::backend;
 use crate::config;
 use crate::db;
 
@@ -136,6 +139,59 @@ fn star_spans(label: &'static str, rating: u8, note: Option<&'static str>) -> Li
     Line::from(spans)
 }
 
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+struct RunningTask {
+    backend: String,
+    child: Child,
+    rx: Receiver<String>,
+    started: Instant,
+    tick: usize,
+    logs: Vec<String>,
+    progress: Option<u16>,
+}
+
+/// Strip ANSI CSI escape sequences so child stderr renders cleanly inside ratatui.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+        } else if !c.is_control() || c == ' ' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Extract an integer percentage (0..=100) from a log/progress line if present.
+fn extract_percent(line: &str) -> Option<u16> {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'%' && i > 0 {
+            let mut start = i;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < i
+                && let Ok(pct) = line[start..i].parse::<u16>()
+                && pct <= 100
+            {
+                return Some(pct);
+            }
+        }
+    }
+    None
+}
+
 struct App {
     screen: Screen,
     backends: Vec<&'static str>,
@@ -148,6 +204,7 @@ struct App {
     style_idx: usize,
     volume_idx: usize,
     status: String,
+    running: Option<RunningTask>,
     should_quit: bool,
 }
 
@@ -220,6 +277,7 @@ impl App {
             style_idx,
             volume_idx,
             status: "Arrow keys to navigate, Enter to select, Tab to switch section, T to test, S to save, Q to quit".into(),
+            running: None,
             should_quit: false,
         })
     }
@@ -334,17 +392,15 @@ impl App {
         };
     }
 
-    fn test_speak(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
+    fn start_test_speak(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
         let backend_name = self.selected_backend().to_string();
         let lang = self.selected_lang().to_string();
         let voice = self.selected_voice().map(String::from);
-        let opts = SpeakOptions {
-            voice: voice.clone(),
-            lang: Some(lang.clone()),
-            style: self.selected_style().map(String::from),
-            volume: self.selected_volume(),
-            ..Default::default()
-        };
+        let style = self.selected_style().map(String::from);
+        let volume = self.selected_volume();
         let text = match lang.as_str() {
             "fr" => "Bonjour, ceci est un test de synthese vocale.",
             "es" => "Hola, esta es una prueba de sintesis de voz.",
@@ -354,35 +410,116 @@ impl App {
             _ => "Hello, this is a voice synthesis test.",
         };
 
-        // Suspend the alternate screen & raw mode so model download progress
-        // bars (hf-hub / piper / kokoro) and stderr logs render cleanly without
-        // corrupting the ratatui frame.
-        let _ = terminal::disable_raw_mode();
-        let _ = io::stdout().execute(LeaveAlternateScreen);
-        eprintln!(
-            "Testing {backend_name} (lang={lang}, voice={})...",
-            voice.as_deref().unwrap_or("default")
-        );
-
-        let outcome = match backend::get_backend(&backend_name) {
-            Ok(b) => match b.speak(text, &opts) {
-                Ok(()) => "Test complete.".into(),
-                Err(e) => format!("Error: {e}"),
-            },
-            Err(e) => format!("Backend error: {e}"),
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("Error: cannot locate vox binary: {e}");
+                return;
+            }
         };
 
-        // Resume TUI and force a full redraw so no stderr artifacts remain.
-        let _ = io::stdout().execute(EnterAlternateScreen);
-        let _ = terminal::enable_raw_mode();
-        let _ = terminal.clear();
+        let mut cmd = Command::new(exe);
+        cmd.args(["-b", &backend_name, "-l", &lang, "--volume"])
+            .arg(format!("{volume:.2}"));
+        if let Some(ref v) = voice {
+            cmd.args(["-v", v]);
+        }
+        if let Some(ref s) = style {
+            cmd.args(["--style", s]);
+        }
+        cmd.arg(text)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
 
-        // Drain any keypresses buffered while downloading/speaking.
-        while event::poll(Duration::ZERO).unwrap_or(false) {
-            let _ = event::read();
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("Error starting test: {e}");
+                return;
+            }
+        };
+
+        let (tx, rx) = mpsc::channel::<String>();
+        if let Some(mut stderr) = child.stderr.take() {
+            thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let mut acc = String::new();
+                while let Ok(n) = stderr.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    for ch in chunk.chars() {
+                        if ch == '\n' || ch == '\r' {
+                            let clean = strip_ansi(acc.trim());
+                            if !clean.is_empty() {
+                                let _ = tx.send(clean);
+                            }
+                            acc.clear();
+                        } else {
+                            acc.push(ch);
+                        }
+                    }
+                }
+                let tail = strip_ansi(acc.trim());
+                if !tail.is_empty() {
+                    let _ = tx.send(tail);
+                }
+            });
         }
 
-        self.status = outcome;
+        self.status = format!("Downloading / speaking with {backend_name}...");
+        self.running = Some(RunningTask {
+            backend: backend_name,
+            child,
+            rx,
+            started: Instant::now(),
+            tick: 0,
+            logs: vec!["Initializing backend...".into()],
+            progress: None,
+        });
+    }
+
+    fn poll_running(&mut self) {
+        let Some(task) = self.running.as_mut() else {
+            return;
+        };
+        task.tick = task.tick.wrapping_add(1);
+        while let Ok(line) = task.rx.try_recv() {
+            if let Some(pct) = extract_percent(&line) {
+                task.progress = Some(pct);
+            }
+            if task.logs.last().map(|s| s.as_str()) != Some(line.as_str()) {
+                task.logs.push(line);
+                if task.logs.len() > 6 {
+                    task.logs.remove(0);
+                }
+            }
+        }
+        if let Ok(Some(exit)) = task.child.try_wait() {
+            // Drain any remaining lines after process exit.
+            while let Ok(line) = task.rx.try_recv() {
+                task.logs.push(line);
+            }
+            let last_msg = task.logs.last().cloned().unwrap_or_default();
+            self.status = if exit.success() {
+                format!("Test complete ({}).", task.backend)
+            } else if !last_msg.is_empty() {
+                format!("Error: {last_msg}")
+            } else {
+                format!("Test failed ({exit}).")
+            };
+            self.running = None;
+        }
+    }
+
+    fn cancel_running(&mut self) {
+        if let Some(mut task) = self.running.take() {
+            let _ = task.child.kill();
+            let _ = task.child.wait();
+            self.status = format!("Cancelled ({}).", task.backend);
+        }
     }
 
     fn save(&mut self) -> Result<()> {
@@ -601,6 +738,60 @@ fn draw(frame: &mut Frame, app: &App) {
         ),
         outer[2],
     );
+
+    // Centered modal overlay while downloading / speaking inside the TUI
+    if let Some(ref task) = app.running {
+        let area = centered_rect(68, 12, frame.area());
+        frame.render_widget(Clear, area);
+
+        let spinner = SPINNER[task.tick % SPINNER.len()];
+        let elapsed = task.started.elapsed().as_secs_f32();
+        let title = format!(
+            " {spinner} {} ({elapsed:.1}s) — Esc to cancel ",
+            task.backend
+        );
+        let block = Block::bordered()
+            .title(title)
+            .border_style(Style::default().fg(Color::Cyan));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let rows = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+        let (pct, label) = match task.progress {
+            Some(p) => (p, format!("{p}%")),
+            None => {
+                // Smooth animated indeterminate progress bar
+                let p = ((task.tick * 4) % 100) as u16;
+                (p, "Downloading / synthesizing...".to_string())
+            }
+        };
+        let gauge = Gauge::default()
+            .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray))
+            .percent(pct)
+            .label(label);
+        frame.render_widget(gauge, rows[0]);
+
+        let log_lines: Vec<Line> = task
+            .logs
+            .iter()
+            .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(Color::Gray))))
+            .collect();
+        frame.render_widget(Paragraph::new(log_lines).wrap(Wrap { trim: true }), rows[2]);
+    }
+}
+
+fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
+    let h = height.min(area.height);
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let w = (area.width * percent_x / 100).max(30).min(area.width);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    Rect::new(x, y, w, h)
 }
 
 pub fn run() -> Result<()> {
@@ -624,10 +815,25 @@ pub fn run() -> Result<()> {
 
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<()> {
     loop {
+        app.poll_running();
         terminal.draw(|f| draw(f, app))?;
 
-        if let Event::Key(key) = event::read()? {
+        let timeout = if app.running.is_some() {
+            Duration::from_millis(80)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        if event::poll(timeout)?
+            && let Event::Key(key) = event::read()?
+        {
             if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if app.running.is_some() {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    app.cancel_running();
+                }
                 continue;
             }
             match key.code {
@@ -639,9 +845,9 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) ->
                 KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.next_screen(),
                 KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.prev_screen(),
                 KeyCode::Char('t') | KeyCode::Enter if app.screen == Screen::Test => {
-                    app.test_speak(terminal);
+                    app.start_test_speak();
                 }
-                KeyCode::Char('t') => app.test_speak(terminal),
+                KeyCode::Char('t') => app.start_test_speak(),
                 KeyCode::Char('s') => {
                     if let Err(e) = app.save() {
                         app.status = format!("Save error: {e}");
@@ -653,6 +859,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) ->
         }
 
         if app.should_quit {
+            app.cancel_running();
             return Ok(());
         }
     }
