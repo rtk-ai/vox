@@ -124,6 +124,8 @@ jobs:
         # shut out everything older than the RTX 40 series.
         env:
           CUDA_COMPUTE_CAP: ${{ matrix.cuda == true && '80' || '' }}
+          VOX_TELEMETRY_URL: ${{ secrets.VOX_TELEMETRY_URL }}
+          VOX_TELEMETRY_TOKEN: ${{ secrets.VOX_TELEMETRY_TOKEN }}
 
       # Evidence for the docs and for install.sh: which CUDA libraries the
       # binary asks the dynamic loader for. ldd only resolves the names, it

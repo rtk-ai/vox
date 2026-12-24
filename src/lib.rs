@@ -25,6 +25,7 @@ pub mod mcp;
 pub mod mic;
 pub mod pack;
 pub mod stt;
+pub mod telemetry;
 pub mod timing;
 pub mod tui;
 pub mod update;

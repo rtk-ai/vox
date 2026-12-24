@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use vox::backend::{self, SpeakOptions, TtsBackend};
 use vox::config::DEFAULT_BACKEND;
-use vox::{clone, daemon, db, init, input, mcp, pack, tui, update};
+use vox::{clone, daemon, db, init, input, mcp, pack, telemetry, tui, update};
 
 fn parse_volume(s: &str) -> Result<f32, String> {
     let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
@@ -127,6 +127,11 @@ enum Commands {
         /// Install a specific release tag (e.g. v0.18.0)
         #[arg(long)]
         version: Option<String>,
+    },
+    /// Manage optional anonymous usage telemetry (status, enable, disable, forget)
+    Telemetry {
+        #[command(subcommand)]
+        action: telemetry::TelemetryAction,
     },
     /// Launch MCP server (stdio transport for Claude Code / Claude Desktop)
     Serve,
@@ -285,6 +290,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     vox::timing::mark("arguments parsed");
 
+    if !matches!(cli.command, Some(Commands::Telemetry { .. })) {
+        telemetry::maybe_ping();
+    }
+
     match cli.command {
         Some(Commands::Clone { action }) => handle_clone(action),
         Some(Commands::Config { action }) => handle_config(action),
@@ -305,6 +314,7 @@ fn main() -> Result<()> {
             force,
             version,
         }) => handle_update(check, force, version),
+        Some(Commands::Telemetry { action }) => telemetry::handle_command(action),
         Some(Commands::Serve) => mcp::run_server(),
         Some(Commands::Pack { action }) => handle_pack(action),
         #[cfg(target_os = "macos")]
@@ -773,6 +783,8 @@ fn handle_init(
     for command in init::PLUGIN_INSTALL_COMMANDS {
         println!("  {command}");
     }
+
+    telemetry::prompt_consent_if_needed();
 
     Ok(())
 }
