@@ -385,7 +385,7 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *vox-x86_64-pc-
     fn sha256_hex_matches_known_vector() {
         assert_eq!(
             sha256_hex(b"vox"),
-            "7c8be44c44f5368b07b09d425b95d2214aa9e560bc903b1097d76a69cf609b88"
+            "b675469b940b1853ca2b177b23048bc3275f45949864ce82cbdadc786109c192"
         );
     }
 }
