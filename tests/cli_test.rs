@@ -792,7 +792,7 @@ fn init_leaves_an_empty_home_empty_and_names_no_tool_to_restart() {
 
     assert_eq!(
         stdout.matches("not installed, skipped").count(),
-        14,
+        24,
         "{stdout}"
     );
     assert!(
